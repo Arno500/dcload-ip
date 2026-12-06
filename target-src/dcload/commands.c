@@ -233,10 +233,7 @@ void cmd_execute(ether_header_t * ether, ip_header_t * ip, udp_header_t * udp, c
 		make_udp(tool_port, ntohs(udp->dest), COMMAND_LEN, (ip_header_t *)(pkt_buf + ETHER_H_LEN), (udp_header_t *)(pkt_buf + ETHER_H_LEN + IP_H_LEN));
 		bb->tx(pkt_buf, ETHER_H_LEN + IP_H_LEN + UDP_H_LEN + COMMAND_LEN);
 
-		if (!booted)
-			disp_info();
-		else
-			disp_status("executing...");
+		disp_status("executing...");
 
 		if (cmd_size&1)
 			*((volatile unsigned int *)(DCLOAD_BASE_P2 + 4)) = 0xdeadbeef; /* enable console */
@@ -360,8 +357,6 @@ void cmd_loadbin(ip_header_t * ip, udp_header_t * udp, command_t * command)
 	}
 
 	if (!running) {
-		if (!booted)
-			disp_info();
 		disp_status("receiving data...");
 	}
 }
@@ -556,8 +551,6 @@ void cmd_donebin(ip_header_t * ip, udp_header_t * udp, command_t * command)
 	bb->tx(pkt_buf, ETHER_H_LEN + IP_H_LEN + UDP_H_LEN + COMMAND_LEN);
 
 	if (!running) {
-		if (!booted)
-			disp_info();
 		disp_status("idle...");
 	}
 }
@@ -669,8 +662,6 @@ void cmd_sendbinq(ip_header_t * ip, udp_header_t * udp, command_t * command)
 void cmd_sendbin(ip_header_t * ip, udp_header_t * udp, command_t * command)
 {
 	if (!running) {
-		if (!booted)
-			disp_info();
 		disp_status("sending data...");
 	}
 

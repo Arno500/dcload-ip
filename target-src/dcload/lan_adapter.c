@@ -707,10 +707,6 @@ void la_bb_loop(int is_main_loop)
 
 	if(is_main_loop)
 	{
-		if(!(booted || running))
-		{
-			disp_info();
-		}
 		if (!la_warm)
 		{
 			// This adapter does not support autonegotiation, so this delay ensures that

@@ -59,7 +59,10 @@ Edit `Makefile.cfg` for your system and network and then run `make`.
   dcload-ip will not work while `link change...` is displayed, or before it is
   displayed the first time. The `link change...` message normally is seen when
   you start dcload-ip, when you execute `dc-tool -r`, and when you disconnect
-  the ethernet cable.
+  the ethernet cable. With the Broadband Adapter, dcload-ip starts the adapter
+  again every 8 seconds while there is no link, sometimes at 10 Mbit only; `10 Mbit`
+  is then displayed next to the adapter's name. To go back to 100 Mbit, unplug
+  the cable for some 10 seconds, or switch the console off and on.
 
 * If an exception is caught while a loaded program is running, the screen
   will turn lighter blue and display the exception info for a time set by

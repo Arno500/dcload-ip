@@ -17,6 +17,7 @@
 #include "irq.h"
 #include "perfctr.h"
 #include "vnic.h"
+#include "video.h"
 
 // TEMP
 //#define LOOP_TIMING
@@ -164,8 +165,8 @@ int rtl_bb_detect(void)
 		installed_adapter = BBA_MODEL;
 
 #if RTL_WARM_START
-		/* Look BEFORE turning anything off -- the two writes below are the
-		 * point of no return. */
+		/* Look BEFORE turning anything off -- rtl_cold() is the point of
+		 * no return. */
 		if (rtl_warm_usable())
 		{
 			g_warm_start = 1;
@@ -173,14 +174,29 @@ int rtl_bb_detect(void)
 		}
 #endif
 
-		g232[0x1414/4] = 0x00000000; // Set this to 0 first thing
-		g232[0x1418/4] = 0x5a14a500; // Ensure GAPS is off
-
-		return 0;
+		return 0;	/* rtl_cold() switches it off and on */
 	}
 	else
 	{
 		return -1;
+	}
+}
+
+/* Reads of the bridge or the chip: at least 25 ms (a 32-bit G2 read measured
+ * 0.26 us at its fastest). Counted, because no clock runs yet at detection. */
+#define RTL_SPINS 100000U
+
+/* Auto-negotiation advertisement, half and full duplex */
+#define RTL_ADV_ALL 0x01e1	/* 10 and 100 */
+#define RTL_ADV_10  0x0061
+
+static void __attribute__((noinline)) rtl_pause(void)
+{
+	unsigned int spins = RTL_SPINS;
+
+	while (--spins)
+	{
+		(void)g232[0x1400/4];
 	}
 }
 
@@ -189,8 +205,9 @@ static void rtl_reset(void)
 	/* Soft-reset the chip */
 	nic8[RT_CHIPCMD] = RT_CMD_RESET;
 
-	/* Wait for it to come back */
-	while (nic8[RT_CHIPCMD] & RT_CMD_RESET);
+	/* Wait for it to come back (bounded, AGENTS.md 4.8) */
+	unsigned int spins = RTL_SPINS;
+	while ((nic8[RT_CHIPCMD] & RT_CMD_RESET) && --spins);
 }
 
 /* Read MAC address */
@@ -201,14 +218,22 @@ static void rtl_read_mac(void)
 	unsigned int tmp;
 
 	tmp = nic32[RT_IDR0];
-	rtl.mac[0] = tmp & 0xff;
-	rtl.mac[1] = (tmp >> 8) & 0xff;
-	rtl.mac[2] = (tmp >> 16) & 0xff;
-	rtl.mac[3] = (tmp >> 24) & 0xff;
+	adapter_bba.mac[0] = tmp & 0xff;
+	adapter_bba.mac[1] = (tmp >> 8) & 0xff;
+	adapter_bba.mac[2] = (tmp >> 16) & 0xff;
+	adapter_bba.mac[3] = (tmp >> 24) & 0xff;
 	tmp = nic32[RT_IDR0+1];
-	rtl.mac[4] = tmp & 0xff;
-	rtl.mac[5] = (tmp >> 8) & 0xff;
-	memcpy(adapter_bba.mac, rtl.mac, 6);
+	adapter_bba.mac[4] = tmp & 0xff;
+	adapter_bba.mac[5] = (tmp >> 8) & 0xff;
+}
+
+/* The link is there and negotiated. Read twice: BMSR's link bit is latched low
+ * on a standard PHY (it reports a drop SINCE the last read). */
+static int __attribute__((noinline)) rtl_link(void)
+{
+	(void)nic16[RT_MII_BMSR/2];
+	/* Bit 15 (100BASE-T4) is always 0: all ones is a chip that does not answer. */
+	return (nic16[RT_MII_BMSR/2] & 0x8024) == 0x24;
 }
 
 static void rtl_init(void)
@@ -220,10 +245,10 @@ static void rtl_init(void)
 
 	/* Setup Rx and Tx buffers */
 	nic32[RT_RXBUF/4] = 0x01840000;
-	nic32[RT_TXADDR0/4 + 0] = 0x01846000;
-	nic32[RT_TXADDR0/4 + 1] = 0x01846800;
-	nic32[RT_TXADDR0/4 + 2] = 0x01847000;
-	nic32[RT_TXADDR0/4 + 3] = 0x01847800;
+	for (unsigned int i = 0; i < 4; i++)
+	{
+		nic32[RT_TXADDR0/4 + i] = 0x01846000 + i*0x800;
+	}
 
 	asm volatile ("nop\n" : : : "memory"); // Compiler barrier so that GCC doesn't get clever here
 
@@ -469,8 +494,8 @@ static void rtl_init(void)
 	/* Enable RX/TX once more */
 	nic8[RT_CHIPCMD] = RT_CMD_RX_ENABLE | RT_CMD_TX_ENABLE;
 
-	/* Enable auto-negotiation and restart that process */
-	nic16[RT_MII_BMCR/2] |= 0x9200;
+	/* NOT the PHY: rtl_bb_loop() comes here to unwedge the ring, and that must
+	 * not drop the link. rtl_bb_init() starts the negotiation. */
 
 	/* Initialize status vars */
 	rtl.cur_tx = 0;
@@ -545,24 +570,18 @@ static int rtl_warm_usable(void)
 	if ((nic32[RT_TXCONFIG/4] & 0x03000700U) != 0x03000100)
 		return 0;
 
-	/* The RX status bits must still be observable, and RX/TX still enabled. */
-	if (nic16[RT_INTRMASK/2] != RT_INT_RX_ACK)
+	/* Ours, or 0: dcload 2.0.3 writes every other register tested here as we do
+	 * and leaves the mask at 0. Refusing it cost one more negotiation, which a
+	 * hot PHY can fail. rtl_warm_adopt() sets the mask. RX/TX still enabled. */
+	if (nic16[RT_INTRMASK/2] & ~RT_INT_RX_ACK)
 		return 0;
 	if ((nic8[RT_CHIPCMD] & (RT_CMD_RX_ENABLE | RT_CMD_TX_ENABLE))
 		!= (RT_CMD_RX_ENABLE | RT_CMD_TX_ENABLE))
 		return 0;
 
-	/*
-	 * And the link must actually be up and negotiated -- not renegotiating it
-	 * is the whole point. BMSR's link bit is latched low (it reports a link
-	 * that has dropped SINCE the last read), so read it twice and believe the
-	 * second one.
-	 */
-	(void)nic16[RT_MII_BMSR/2];
-	if ((nic16[RT_MII_BMSR/2] & 0x24) != 0x24)
-		return 0;
-
-	return 1;
+	/* And the link must actually be up and negotiated -- not renegotiating it
+	 * is the whole point. */
+	return rtl_link();
 }
 
 
@@ -611,6 +630,7 @@ static void rtl_warm_adopt(void)
 
 	/* Conditions raised during someone else's session are not ours to act on. */
 	nic16[RT_INTRSTATUS/2] = 0xffff;
+	nic16[RT_INTRMASK/2] = RT_INT_RX_ACK;	/* 0 after a 2.0.3 */
 	nic32[RT_RXMISSED/4] = 0;
 
 	/* Undo the bb->stop() cmd_execute() did on the way out. This is the one
@@ -649,17 +669,29 @@ void rtl_handoff_save(unsigned int ip)
 	mem32[RTL_HANDOFF_OFF/4] = RTL_HANDOFF_MAGIC; /* magic last: it validates the pair */
 }
 
-int rtl_bb_init(void)
+/*
+ * THE COLD START, AND THE TIME THE CHIP NEEDS.
+ *
+ * Out of reset the chip loads its configuration from its EEPROM: "about 2 ms"
+ * (datasheet, 9346CR), BMCR's bits and the MAC first, the PHY and twister
+ * parameters LAST. Nothing used to wait for it: GAPS was switched off and on
+ * within microseconds, and what stood between that and rtl_init() was the
+ * clearing of the SRAM, itself some 2 ms. A load cut short would leave a right
+ * MAC on the screen and a PHY that does not link. Whether the bridge's ready bit
+ * covers the load is not known, so both sides get a real pause.
+ *
+ * And BMCR's bits 13, 12 (auto-negotiation enable) and 8 are only written with
+ * the configuration registers unlocked (same page; Linux's 8139too does it).
+ * Locked, the enable was whatever the EEPROM had left. The PHY reset is let
+ * finish first: it puts 62h-74h, the advertisement included, back to defaults.
+ */
+static int rtl_cold(unsigned int advert)
 {
 	int i;
 
-#if RTL_WARM_START
-	if (g_warm_start)
-	{
-		rtl_warm_adopt();
-		return 0;
-	}
-#endif
+	g232[0x1414/4] = 0x00000000; // Set this to 0 first thing
+	g232[0x1418/4] = 0x5a14a500; // Ensure GAPS is off
+	rtl_pause();
 
 	// The BBA uses the range 0x01840000-0x0184ffff for TX and RX (with usage above
 	// 0x01848000 apparently for GAPS DMA), plus the 2 bytes at 0x0183fffc for... something
@@ -676,6 +708,8 @@ int rtl_bb_init(void)
 	if (!(g232[0x1418/4] & 1)) { // timed out waiting for rtl8139c to init
 		return -1;
 	}
+
+	rtl_pause();	/* the EEPROM load */
 
 	g232[0x1420/4] = 0x01000000;
 	g232[0x1424/4] = 0x01000000;
@@ -717,38 +751,43 @@ int rtl_bb_init(void)
 
 	// do this weird dance
 	// Appears to set and check some magic numbers to know if it's being initted properly...?
-	if(g232[0x141c/4] == 0x41474553) // Hah, this is ASCII for 'SEGA' in little-endian
-	{
-		g232[0x141c/4] = 0x55aaff00;
-
-		if(g232[0x141c/4] == 0x55aaff00)
-		{
-			g232[0x141c/4] = 0xaa5500ff;
-
-			if(g232[0x141c/4] == 0xaa5500ff)
-			{
-				g232[0x141c/4] = 0x41474553;
-				// I think GAPS automatically pulls RSTB low for 120ns, which causes the
-				// EEPROM to autoload all the registers initially. So we don't need to
-				// worry about it.
-				rtl_init();
-			}
-			else
-			{
-				return -3;
-			}
-		}
-		else
-		{
-			return -2;
-		}
-	}
-	else
+	if(g232[0x141c/4] != 0x41474553) // Hah, this is ASCII for 'SEGA' in little-endian
 	{
 		return -1;
 	}
+	g232[0x141c/4] = 0x55aaff00;
+	if(g232[0x141c/4] != 0x55aaff00)
+	{
+		return -1;
+	}
+	g232[0x141c/4] = 0xaa5500ff;
+	if(g232[0x141c/4] != 0xaa5500ff)
+	{
+		return -1;
+	}
+	g232[0x141c/4] = 0x41474553;
+
+	rtl_init();
+	nic8[RT_CFG9346] = 0xc0;
+	nic16[RT_MII_BMCR/2] = 0x8000;	/* reset the PHY */
+	rtl_pause();
+	nic16[RT_AS_ADVERT/2] = advert;
+	nic16[RT_MII_BMCR/2] = 0x1200;	/* negotiate */
+	nic8[RT_CFG9346] = 0;
 
 	return 0;
+}
+
+int rtl_bb_init(void)
+{
+#if RTL_WARM_START
+	if (g_warm_start)
+	{
+		rtl_warm_adopt();
+		return 0;
+	}
+#endif
+	return rtl_cold(RTL_ADV_ALL);
 }
 
 /*
@@ -772,7 +811,7 @@ int rtl_link_snap(unsigned int *out)
 
 	for (i = 0; i < 6; i++)
 	{
-		bad |= (nic8[RT_IDR0 + i] != rtl.mac[i]);
+		bad |= (nic8[RT_IDR0 + i] != adapter_bba.mac[i]);
 	}
 	out[0] = nic8[RT_IDR0] | (nic8[RT_IDR0 + 1] << 8) | (nic8[RT_IDR0 + 2] << 16)
 		 | ((unsigned int)nic8[RT_IDR0 + 3] << 24);
@@ -1052,35 +1091,11 @@ static void rx_advance(unsigned int rx_size)
 	if(rtl.cur_rx >= RX_BUFFER_LEN)
 	{
 		g_rx_wraps++;
-		// Prevent underflowing the RX buffer
 		rtl.cur_rx %= RX_BUFFER_LEN;
-		g_rx_last_capr = (rtl.cur_rx - 16) & (RX_BUFFER_LEN - 1);
-		g_rx_last_cbr = nic16[RT_RXBUFHEAD/2];
-		nic16[RT_RXBUFTAIL/2] = g_rx_last_capr;
-		// According to the RTL8139C datasheet, 0xfff0 = 65520 is the default value of the register,
-		// and the register cannot be written to before data has been read from the buffer for some
-		// reason. So, presumably, we can just use that value here.
-		//
-		// Although, in the specific case of this system with the GAPS PCI Bridge, we can also just use
-		// 0x7ff0 since that's a well-known memory location (it's the last 16 bytes of the last txdesc.
-		// Because each txdesc is 2048 bytes and no more than 1536 bytes will ever be written there, it
-		// seems like a pretty safe place to put... whatever that apparently 100% necessary offset of
-		// -16 is for).
 	}
-	else
-	{
-		rtl.cur_rx %= RX_BUFFER_LEN;
-		g_rx_last_capr = (rtl.cur_rx - 16) & (RX_BUFFER_LEN - 1);
-		g_rx_last_cbr = nic16[RT_RXBUFHEAD/2];
-		nic16[RT_RXBUFTAIL/2] = g_rx_last_capr;
-		// Why 16? NetBSD and Linux do this, too. Status is 4, CRC appended is 4, what's the other 8?
-		// Things don't work if this isn't 16, anyways (I tried changing it). Maybe this is 16 for DMA reasons?
-		// RealTek does it here: https://www.cs.usfca.edu/~cruse/cs326f04/RTL8139_ProgrammersGuide.pdf
-		// Maybe this is why 16: initial value is 0x0fff0 according to the RTL8139C datasheet:
-		// https://people.freebsd.org/~wpaul/RealTek/spec-8139c(160).pdf
-		// This stays the same regardless of wrap/nowrap, as well.
-		// Wow, even QEMU emulates this "off by 16" thing here: https://github.com/qemu/qemu/blob/master/hw/net/rtl8139.c#L2532
-	}
+	g_rx_last_capr = (rtl.cur_rx - 16) & (RX_BUFFER_LEN - 1);
+	g_rx_last_cbr = nic16[RT_RXBUFHEAD/2];
+	nic16[RT_RXBUFTAIL/2] = g_rx_last_capr;
 
 	// Ack it -- the RECEPTION, not the ring conditions. See RT_INT_RX_FRAME_ACK.
 	unsigned short i = nic16[RT_INTRSTATUS/2];
@@ -1419,9 +1434,9 @@ unsigned int g_rx_reinit = 0;		/* ring refused to drain, NIC re-initialised */
 unsigned int g_rx_last_capr = 0;	/* CAPR as we last published it */
 unsigned int g_rx_last_cbr = 0;		/* CBR as the chip last reported it */
 unsigned int g_rx_polls = 0;		/* poll iterations, a liveness heartbeat */
-unsigned int g_rx_linkchange = 0;	/* entered the PHY-reset branch */
-unsigned int g_rx_link_giveup = 0;	/* a bounded link wait ran out */
-unsigned int g_rx_underrun_ack = 0;	/* underrun acked without touching the PHY */
+unsigned int g_rx_linkchange = 0;	/* the link was lost */
+unsigned int g_rx_link_giveup = 0;	/* no link in time: negotiation started again */
+unsigned int g_rx_underrun_ack = 0;	/* the same bit with the link up */
 unsigned int g_rx_status_drop = 0;	/* frame consumed but never delivered */
 unsigned int g_rx_last_bad_status = 0;	/* the status word that caused the last one */
 /*
@@ -1436,10 +1451,55 @@ unsigned int g_rx_last_bad_status = 0;	/* the status word that caused the last o
  */
 unsigned int g_rx_missed = 0;
 
-/* Spins before a link wait gives up. Large enough that a genuine
- * auto-negotiation completes, small enough that a dead link costs a blip
- * rather than the session. */
-#define RTL_LINK_SPIN_LIMIT 200000u
+/*
+ * THE LINK IS LEFT ALONE, AND NEGOTIATED AGAIN ONLY WHEN IT DOES NOT COME.
+ *
+ * ISR bit 5 is "packet underrun OR link change": CAPR written with the ring
+ * empty raises it, and so does a link that has just come UP. dcload 2.0.3 resets
+ * the PHY on every one of them, then spins without bound for the link and for
+ * another interrupt: at least two negotiations must succeed, and a console hot
+ * from a long session sat at "link change...". The PHY negotiates by itself
+ * after a loss (ANE is set), so nothing here drops a link or waits for one.
+ *
+ * Only a link still missing after RTL_LINK_TRY_TICKS starts the chip again, from
+ * its reset (rtl_cold()): a bad start is then not for the whole session. The
+ * second time, then one in four, it advertises 10 Mbit only, whose signalling
+ * asks much less of a marginal PHY than 100BASE-TX.
+ *
+ * Never under a program (`running`), and not in the resident images: they run on
+ * a link the universal image brought up, and have neither DHCP nor a screen.
+ */
+#if !DCLOAD_RESIDENT
+#define RTL_LINK_TRY_TICKS 100000000U	/* 8 s (Pck/4); a negotiation takes 2-4 */
+static unsigned int link_t0;		/* when the link was lost, or last started */
+
+static void rtl_link_watch(void)
+{
+	if (rtl_link())
+	{
+		rtl_link_up = 1;
+		disp_status("idle...");
+		if (nic8[RT_MEDIASTATUS] & 0x08)
+		{
+			draw_string(400, 78, "10 Mbit", STR_COLOR);
+		}
+		announce_presence();	/* main()'s went out before the link */
+		/* A DHCP wait begun without the link: ask again now. */
+		if (timeout_loop > 0)
+		{
+			dhcp_attempts = 0;
+			timeout_loop = -1;
+			escape_loop = 1;
+		}
+	}
+	else if (clk_since(link_t0) > RTL_LINK_TRY_TICKS)
+	{
+		disp_status("link change...");
+		rtl_cold(((++g_rx_link_giveup & 3) == 2) ? RTL_ADV_10 : RTL_ADV_ALL);
+		link_t0 = clk_now();
+	}
+}
+#endif
 
 /*
  * Clock-free deadline. The performance counter is unusable once a game is
@@ -1466,19 +1526,12 @@ void rtl_bb_loop(int is_main_loop)
 
 	if(is_main_loop)
 	{
-		if(!(booted || running))
-		{
-			disp_info();
-		}
-
-		/*
-		 * Need to wait for a link change before it's OK to do anything --
-		 * EXCEPT on a warm start, where the link never went down and no such
-		 * event is ever coming. rtl_warm_usable() has already read BMSR and
-		 * required both link and auto-negotiation, so the answer is known.
-		 * Waiting anyway would gate set_ip_dhcp() forever.
-		 */
-		rtl_link_up = g_warm_start;
+		/* rtl_link_watch() says when the link is there: at the first poll
+		 * on a warm start. */
+#if !DCLOAD_RESIDENT
+		rtl_link_up = 0;
+		link_t0 = clk_now();
+#endif
 	}
 
 	if (timeout_loop > 0)
@@ -1545,95 +1598,34 @@ void rtl_bb_loop(int is_main_loop)
 			escape_loop = 1;
 		}
 
-		/* link change */
+		/* Packet underrun or link change (rtl_link_watch()) */
 		if (__builtin_expect(intr & RT_INT_RXFIFO_UNDERRUN, 0))
 		{
-			/*
-			 * THIS BIT IS SHARED: "packet underrun OR link change". Taking the
-			 * PHY-reset path for every underrun is self-sustaining -- writing
-			 * BMCR 0x9200 restarts auto-negotiation, which drops the link,
-			 * which sets the bit again. The visible symptom is the on-screen
-			 * status flickering between "link change..." and "idle...", and
-			 * the invisible one is that every reset discards whatever was in
-			 * flight: a steady trickle of lost packets with no congestion
-			 * behind it.
-			 *
-			 * So look before resetting. If auto-negotiation still reports
-			 * complete, the link is fine and this was an underrun: acknowledge
-			 * it and carry on.
-			 */
-			if (nic16[RT_MII_BMSR/2] & 0x20)
+			nic16[RT_INTRSTATUS/2] = RT_INT_RXFIFO_UNDERRUN;
+			intr &= ~RT_INT_RXFIFO_UNDERRUN;
+			if (rtl_link())
 			{
 				g_rx_underrun_ack++;
-				nic16[RT_INTRSTATUS/2] = RT_INT_RXFIFO_UNDERRUN;
-				rtl_link_up = 1;
-				intr &= ~RT_INT_RXFIFO_UNDERRUN;
-				continue;
 			}
-
-			if (booted && (!running))
+			else
 			{
-				disp_status("link change...");
-			}
-
-			/*
-			 * BOUND BOTH WAITS. THEY USED TO BE `while (!cond);`.
-			 *
-			 * This branch resets the PHY and then spins for auto-negotiation
-			 * and for the follow-up interrupt. Nothing guarantees either ever
-			 * arrives -- and when they do not, dcload stops dead INSIDE one
-			 * poll iteration, still nominally "in bb->loop" but never looking
-			 * at the ring again. Measured on Sonic Adventure: g_rx_polls went
-			 * from ~45000 per 0.3 s to ONE per 0.26 s while g_rx_frames froze,
-			 * the host retransmitted into a DC that was no longer listening,
-			 * and the read timed out with no answer. It looked for a long time
-			 * like a lost packet; it was the loader hanging on the PHY.
-			 *
-			 * A bounded wait that gives up is always right here: the link is
-			 * either back, in which case the next poll sees it, or it is not,
-			 * in which case spinning changes nothing. Every hardware wait in
-			 * dcload is supposed to be bounded -- this pair was missed.
-			 */
-			g_rx_linkchange++;
-			nic16[RT_MII_BMCR/2] = 0x9200;
-
-			/* wait for valid link */
-			{
-				unsigned int spins = RTL_LINK_SPIN_LIMIT;
-				while (!(nic16[RT_MII_BMSR/2] & 0x20) && --spins);
-				if (!spins)
+				g_rx_linkchange++;
+#if !DCLOAD_RESIDENT
+				if (rtl_link_up && !running)
 				{
-					g_rx_link_giveup++;
+					rtl_link_up = 0;
+					link_t0 = clk_now();
+					disp_status("link change...");
 				}
+#endif
 			}
-
-			/* wait for the additional link change interrupt that is coming */
-			{
-				unsigned int spins = RTL_LINK_SPIN_LIMIT;
-				while (!(nic16[RT_INTRSTATUS/2] & RT_INT_RXFIFO_UNDERRUN) && --spins);
-				if (!spins)
-				{
-					g_rx_link_giveup++;
-				}
-			}
-			nic16[RT_INTRSTATUS/2] = RT_INT_RXFIFO_UNDERRUN;
-
-			if (booted && (!running))
-			{
-				disp_status("idle...");
-			}
-
-			/* if we were waiting in a loop with a timeout when link changed, timeout
-			 * immediately upon bringing link back up, so we can retry immediately */
-			if (timeout_loop > 0 )
-			{
-				dhcp_attempts = 0;
-				timeout_loop = -1;
-				escape_loop = 1;
-			}
-
-			rtl_link_up = 1; // Good to go!
 		}
+#if !DCLOAD_RESIDENT
+		if (__builtin_expect(!rtl_link_up && !running, 0))
+		{
+			rtl_link_watch();
+		}
+#endif
 
 		/* Rx FIFO overflow */
 		if (intr & RT_INT_RXFIFO_OVERFLOW)

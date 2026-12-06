@@ -426,15 +426,6 @@ static void update_lease_time_display(unsigned int new_time)
 // for that kind of direct link between two hosts.
 void set_ip_dhcp(void)
 {
-	// Normally this would be if(!booted). However, this branch is not likely to
-	// run frequently at all, so tell GCC to minimize its footprint in set_ip_dhcp()
-	// with this macro. Ergo, we expect !booted to evaluate to 0.
-	if(__builtin_expect(!booted, 0))
-	{
-		disp_info();
-		disp_status("idle...");
-	}
-
 	// Check renewal condition. Only matters if dhcp_lease_time has been set before.
 	// The counter is 48-bit, so the max lease time allowed in 1 count = 1 cycle
 	// mode is around 1410902 seconds. That's about 16.33 days.
@@ -1100,11 +1091,7 @@ int main(void)
 	maple_init();
 #endif
 
-	if (!booted) {
-		disp_info();
-	} else {
-		booted = 0;
-	}
+	disp_info();	/* sets booted: nothing after this has to test it and draw */
 
 	/*
 		scif_puts(NAME);

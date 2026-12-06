@@ -242,7 +242,7 @@ a build variable because it is per-game (§4.11). Defaults (LOW layout):
 | Address | What |
 | --- | --- |
 | `0x8c004000` | dcload's base. `+4` = `0xdeadbeef` magic, `+8` = syscall trampoline pointer (the example-program ABI). |
-| `0x8c00db00` | `_end` with default flags (2026-10-16). Code and BSS are all below it. Over the `0x8c00c000` bound (§4.6). |
+| `0x8c00db28` | `_end` with default flags (2026-12-06). Code and BSS are all below it. Over the `0x8c00c000` bound (§4.6). |
 | `_end`..`_stack` | the loader's stack; also `.gdstage` (NOLOAD, `GD_STAGE_BIG_SECTORS` × 2 KB), used only under a Windows CE title (§4.15). |
 | `0x8c00f400` | `_stack` (LOW layout), **the VBR handed to the title**, the link address of `exception`, and the BIOS VBR. Only `_stack` moves with the base. |
 | `0x8c010000` | the title's load address; `exception.bin` ends just before it. |
@@ -500,14 +500,14 @@ its stack margin; the title then fails `gdFsInit` and exits to the BIOS menu
 (flycast logs `SYS_MISC 1`, then `REIOS: Booting up`) or spins forever.
 isoldr does not meet this because its image ends at `0x8c007400`.
 
-**Where it stands (2026-10-17, `make loaders` of `6a39620` + `GD_DMAEND_SLOT`):**
+**Where it stands (2026-12-06):**
 
 | Image | `_end` | `.gdstage` ends under `_stack` |
 | --- | --- | --- |
-| LOW (the CD build) | `0x8c00db00`, 6.8 KB over the bound | 256 B |
-| universal (`dcload-relocatable.elf`, HIGH) | base+`0xa3bc` | 64 B |
-| resident (`dcload-resident.elf`) | base+`0xa1e0` | 544 B |
-| network (`dcload-resident-net.elf`) | base+`0xa400` | **0 B** |
+| LOW (the CD build) | `0x8c00db28`, 6.8 KB over the bound | 192 B |
+| universal (`dcload-relocatable.elf`, HIGH) | base+`0xa3d4` | 32 B |
+| resident (`dcload-resident.elf`) | base+`0xa0a0` | 864 B |
+| network (`dcload-resident-net.elf`) | base+`0xa2d8` | 288 B |
 
 - **The CD loader cannot host a retail Katana title at its own base.** That is
   accepted (user decision, 2026-09-21): the host chainloads its own HIGH set
@@ -561,9 +561,30 @@ Each rule was a real defect in the stock tree:
 5. **Overflow is back-pressure, not a fault.** Drain first; re-initialise only
    if the ring refuses to empty.
 
-And **every hardware wait is bounded** (`RTL_LINK_SPIN_LIMIT`,
-`RTL_TX_WAIT_TICKS`): an unbounded link-change spin once dropped the poll loop
+And **every hardware wait is bounded** (`RTL_TX_WAIT_TICKS`): an unbounded link-change spin once dropped the poll loop
 from ~45000 iterations per 0.3 s to one.
+
+**The link is left alone** (`rtl_link_watch()`, whose header is the account).
+ISR bit 5 is "packet underrun OR link change", and a link coming *up* raises it
+too. dcload 2.0.3 resets the PHY on each one and waits without bound: on the
+user's console, hot after a long session, it stays at "link change..." until a
+long power-off, while a session already up never fails: the start is what heat
+breaks (likely, not proven). So:
+
+- Nothing resets the PHY on that bit: it is acknowledged and BMSR read. The PHY
+  negotiates by itself after a loss.
+- **A cold start gives the chip its time** (`rtl_cold()`, whose header is the
+  account): at least 25 ms with GAPS off, 25 ms after it is on for the EEPROM
+  load ("about 2 ms", the PHY parameters last; nothing used to wait for it),
+  25 ms after the PHY reset. BMCR is written with `9346CR` = `0xc0`: locked, the
+  auto-negotiation enable cannot be written.
+- Only `rtl_cold()` starts a negotiation. `rtl_init()` does not touch
+  the PHY: `rtl_bb_loop()` calls it to unwedge the ring, under a title too.
+- In the images with a screen, and never under a program, a link missing for 8 s
+  restarts the chip from its reset; the second time, then one in four, advertising 10 Mbit
+  only ("10 Mbit" on the adapter's line). `g_rx_link_giveup` counts these,
+  `g_rx_linkchange` the losses, `g_rx_underrun_ack` the bit with the link up.
+- flycast's link is always up: only the console tests a loss.
 
 **Read the GAPS DMA window (`0x81848000`) 32 bits at a time only**
 (`memcpy_32bit`). `SH4_aligned_memcpy` reads it with `fmov.d` (64-bit accesses):
@@ -583,7 +604,10 @@ link-change events. So:
 - **`rtl_warm_adopt()`** re-reads the MAC, jumps `CAPR` to `CBR` to **discard
   the backlog** (the likely frame there is a retransmitted `EXEC`, which would
   reload forever), resets `cur_tx`, clears stale status, re-enables RX.
-- `rtl_bb_loop()` must not clear `rtl_link_up` on a warm start.
+- **A chip left by dcload 2.0.3 is adopted too**: it differs only in `INTRMASK`,
+  which it leaves at 0; `rtl_warm_adopt()` sets it. Not yet run on the console
+  (flycast never warm starts).
+- `rtl_link_watch()` finds the link up at the first poll of a warm start.
 - **The IP travels in the adapter's SRAM**, at GAPS offset `0x5000` (magic
   `'DCWS'` + IP + complement), written by `rtl_handoff_save()` just before
   `go()` and read into `g_warm_ip`. RAM cannot carry it (1st_read zero-fills,
@@ -594,8 +618,8 @@ link-change events. So:
   from the title's loader (§4.21).
 - **Learning the network without a lease** (`NET_CFG_INFORM`, `adapter.h`: the
   universal image only). A CD older than this carry leaves an address without
-  its network, and 2.0.3 does not leave the chip for a warm start at all: the
-  universal image then starts cold and takes its address from the host's first
+  its network, and 2.0.3 leaves no address at all: the universal image then
+  takes its address from the host's first
   packets (`cmd_loadbin()`). While `g_net_cfg_known` is 0 (a valid check or a
   lease's ACK sets it), `set_ip_dhcp()` sends one DHCPINFORM from that address
   (`dhcp_inform()`, RFC 2131 §3.4, 2 s) from the main loop with the link up;
@@ -1342,8 +1366,7 @@ its servers; Phantasy Star Online Ver.2 PAL reaches its server.
   title's FPSCR): check `vnic.asm` after a change. `_vnic_etd`, `_vnic_pso` and
   `g_vnic_late_entry` are `--gc-sections` roots (`--require-defined`).
 - **Its own image**, `dcload-resident-net.elf` (`LOADER_NET_FLAGS`: resident +
-  `WITH_VNIC=1 DCLOAD_OS=katana`). **Its `.gdstage` ends exactly at `_stack`**
-  (§4.6): any byte added comes from tightening code.
+  `WITH_VNIC=1 DCLOAD_OS=katana`). Its room under `_stack` is in §4.6.
 - **The flash** (`vnic_flash_arm()` at EXEC takes the flashrom vector
   `0x8c0000b8` when the host filled `g_vnic_isp`). A title uses the adapter
   only if flash partition 2 holds block `0xE0` (KOS `dc/flashrom.h`).

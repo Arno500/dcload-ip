@@ -252,7 +252,7 @@
  * tried only if the driver refuses the command.
  *
  * BOUNDED, like every other hardware wait (AGENTS.md 4.8) -- on a spin count,
- * in the style of RTL_LINK_SPIN_LIMIT and MAPLE_DMA_SPIN_LIMIT, rather than on
+ * in the style of MAPLE_DMA_SPIN_LIMIT, rather than on
  * the loader's clock, whose deadline would cost more of
  * the footprint (4.6) than this whole function is worth. What one ExecServer
  * costs here has not been measured: the bound is on iterations, not on time.
@@ -275,7 +275,7 @@ typedef int (*gd_syscall_t)(int, int, int, int);
 
 /* ExecServer calls one STOP may take. It answers in a handful; this is the
  * "the drive is not answering at all" bound, in the style of the loader's
- * other hardware waits (RTL_LINK_SPIN_LIMIT, MAPLE_DMA_SPIN_LIMIT). */
+ * other hardware waits (MAPLE_DMA_SPIN_LIMIT). */
 #define GD_SPINDOWN_SPIN_LIMIT 200000u
 
 /*

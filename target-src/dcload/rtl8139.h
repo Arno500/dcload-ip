@@ -109,7 +109,6 @@
 typedef struct {
 	unsigned short cur_rx;                /* Current Rx read ptr */
 	unsigned short cur_tx;                /* Current available Tx slot */
-	unsigned char  mac[6];                /* Mac address */
 } rtl_status_t;
 
 int rtl_bb_detect(void);
